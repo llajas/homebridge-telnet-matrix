@@ -76,9 +76,12 @@ class TelnetMatrixAccessory {
 
     this.name = config.name;
     this.host = config.host;
-    this.port = config.port || 4999;
-    this.timeoutMs = config.timeoutMs || 2000;
-    this.pollIntervalSeconds = config.pollIntervalSeconds || 30;
+    this.port = Number(config.port || 4999);
+    this.timeoutMs = Number(config.timeoutMs || 5000);
+    this.pollIntervalSeconds = Number(config.pollIntervalSeconds || 30);
+    this.idleTimeoutMs = Number(config.idleTimeoutMs || 300);
+    this.commandTerminator = config.commandTerminator === 'crlf' ? '\r\n' : '\r';
+
     this.inputs = Array.isArray(config.inputs) && config.inputs.length > 0
       ? config.inputs
       : this.defaultInputs();
@@ -86,6 +89,7 @@ class TelnetMatrixAccessory {
     this.active = this.Characteristic.Active.ACTIVE;
     this.activeIdentifier = 1;
     this.pollTimer = null;
+    this.refreshInProgress = false;
 
     this.setupAccessory();
     this.startPolling();
@@ -126,7 +130,10 @@ class TelnetMatrixAccessory {
 
     this.tvService
       .setCharacteristic(this.Characteristic.ConfiguredName, this.name)
-      .setCharacteristic(this.Characteristic.SleepDiscoveryMode, this.Characteristic.SleepDiscoveryMode.ALWAYS_DISCOVERABLE);
+      .setCharacteristic(
+        this.Characteristic.SleepDiscoveryMode,
+        this.Characteristic.SleepDiscoveryMode.ALWAYS_DISCOVERABLE
+      );
 
     this.tvService.getCharacteristic(this.Characteristic.Active)
       .onGet(this.handleGetActive.bind(this))
@@ -199,6 +206,11 @@ class TelnetMatrixAccessory {
     this.activeIdentifier = inputId;
     this.tvService.updateCharacteristic(this.Characteristic.ActiveIdentifier, inputId);
     this.tvService.updateCharacteristic(this.Characteristic.Active, this.Characteristic.Active.ACTIVE);
+
+    // Refresh after setting so HomeKit stays honest if the device disagrees.
+    setTimeout(() => {
+      this.refreshState();
+    }, 500);
   }
 
   async handleRemoteKey(value) {
@@ -237,6 +249,8 @@ class TelnetMatrixAccessory {
 
   async getCurrentInput() {
     const response = await this.sendCommand('read');
+    this.log.debug(`${this.name}: response to "read" => ${JSON.stringify(response)}`);
+
     const parsed = this.parseInputFromResponse(response);
 
     if (!parsed) {
@@ -256,6 +270,11 @@ class TelnetMatrixAccessory {
       return Number(match[1]);
     }
 
+    const selectedMatch = response.match(/(?:i|in|input)\s*0?([1-8])/i);
+    if (selectedMatch) {
+      return Number(selectedMatch[1]);
+    }
+
     const lines = response.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
     for (const line of lines) {
       const lineMatch = line.match(/0?([1-8])$/);
@@ -268,6 +287,13 @@ class TelnetMatrixAccessory {
   }
 
   async refreshState() {
+    if (this.refreshInProgress) {
+      this.log.debug(`${this.name}: refresh already in progress, skipping`);
+      return;
+    }
+
+    this.refreshInProgress = true;
+
     try {
       const currentInput = await this.getCurrentInput();
 
@@ -280,6 +306,8 @@ class TelnetMatrixAccessory {
       this.tvService.updateCharacteristic(this.Characteristic.Active, this.Characteristic.Active.ACTIVE);
     } catch (error) {
       this.log.warn(`${this.name}: failed to refresh state: ${error.message}`);
+    } finally {
+      this.refreshInProgress = false;
     }
   }
 
@@ -302,6 +330,7 @@ class TelnetMatrixAccessory {
     return new Promise((resolve, reject) => {
       let response = '';
       let settled = false;
+      let idleTimer = null;
 
       const socket = new net.Socket();
 
@@ -309,39 +338,82 @@ class TelnetMatrixAccessory {
         if (settled) {
           return;
         }
-        settled = true;
 
-        clearTimeout(timeout);
-        socket.destroy();
+        settled = true;
+        clearTimeout(overallTimeout);
+
+        if (idleTimer) {
+          clearTimeout(idleTimer);
+          idleTimer = null;
+        }
+
+        try {
+          socket.destroy();
+        } catch (destroyError) {
+          // ignore
+        }
 
         if (err) {
           reject(err);
         } else {
-          resolve(result);
+          resolve((result || '').trim());
         }
       };
 
-      const timeout = setTimeout(() => {
+      const resetIdleTimer = () => {
+        if (idleTimer) {
+          clearTimeout(idleTimer);
+        }
+
+        idleTimer = setTimeout(() => {
+          finish(null, response);
+        }, this.idleTimeoutMs);
+      };
+
+      const overallTimeout = setTimeout(() => {
+        // If we received *something*, return it instead of hard failing.
+        if (response.length > 0) {
+          finish(null, response);
+          return;
+        }
+
         finish(new Error(`Timed out after ${this.timeoutMs}ms sending command "${command}"`));
       }, this.timeoutMs);
 
       socket.on('connect', () => {
         this.log.debug(`${this.name}: connected to ${this.host}:${this.port}`);
-        socket.write(`${command}\r`);
+        socket.write(`${command}${this.commandTerminator}`);
+        resetIdleTimer();
       });
 
       socket.on('data', (data) => {
         response += data.toString();
+        resetIdleTimer();
+      });
+
+      socket.on('end', () => {
+        finish(null, response);
+      });
+
+      socket.on('close', () => {
+        if (response.length > 0) {
+          finish(null, response);
+        }
+      });
+
+      socket.on('timeout', () => {
+        if (response.length > 0) {
+          finish(null, response);
+        } else {
+          finish(new Error(`Socket timeout after ${this.timeoutMs}ms sending command "${command}"`));
+        }
       });
 
       socket.on('error', (error) => {
         finish(new Error(`Socket error: ${error.message}`));
       });
 
-      socket.on('close', () => {
-        finish(null, response.trim());
-      });
-
+      socket.setTimeout(this.timeoutMs);
       socket.connect(this.port, this.host);
     });
   }
