@@ -1,0 +1,21 @@
+{
+  "name": "homebridge-telnet-matrix",
+  "version": "1.0.0",
+  "description": "Homebridge plugin for controlling a telnet/TCP input switcher",
+  "main": "index.js",
+  "keywords": [
+    "homebridge-plugin",
+    "homebridge",
+    "telnet",
+    "matrix",
+    "switcher",
+    "television"
+  ],
+  "engines": {
+    "homebridge": ">=1.6.0",
+    "node": ">=18.0.0"
+  },
+  "homepage": "https://example.com",
+  "author": "You",
+  "license": "MIT"
+}
